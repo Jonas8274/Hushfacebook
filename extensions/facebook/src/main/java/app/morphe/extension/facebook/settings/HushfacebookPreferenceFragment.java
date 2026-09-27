@@ -1,0 +1,1751 @@
+/*
+ * Copyright 2026 Hushfacebook contributors
+ * https://github.com/SysAdminDoc/Hushfacebook
+ *
+ * Built on SysAdminDoc/hushfeed (GPL-3.0).
+ */
+package app.morphe.extension.facebook.settings;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.Dialog;
+import android.content.ActivityNotFoundException;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.ColorDrawable;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Environment;
+import android.preference.EditTextPreference;
+import android.preference.ListPreference;
+import android.preference.Preference;
+import android.preference.PreferenceCategory;
+import android.preference.PreferenceScreen;
+import android.preference.SwitchPreference;
+import android.preference.TwoStatePreference;
+import android.text.InputType;
+import android.text.Layout;
+import android.text.util.Linkify;
+import android.util.TypedValue;
+import android.view.ContextThemeWrapper;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.AbsListView;
+import android.widget.AdapterView;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.ListAdapter;
+import android.widget.ListView;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+
+import androidx.annotation.Nullable;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+
+import app.morphe.extension.facebook.comments.CommentOrder;
+import app.morphe.extension.facebook.download.DownloadQuality;
+import app.morphe.extension.facebook.download.FileNameTemplate;
+import app.morphe.extension.facebook.download.SaveFolder;
+import app.morphe.extension.facebook.feed.PostWords;
+import app.morphe.extension.facebook.navigation.StartTab;
+import app.morphe.extension.shared.L10n;
+import app.morphe.extension.shared.Logger;
+import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.settings.BaseSettings;
+import app.morphe.extension.shared.settings.BooleanSetting;
+import app.morphe.extension.shared.settings.HushfacebookPause;
+import app.morphe.extension.shared.settings.Setting;
+import app.morphe.extension.shared.settings.StringSetting;
+import app.morphe.extension.shared.settings.preference.AbstractPreferenceFragment;
+import app.morphe.extension.shared.settings.preference.ClearLogBufferPreference;
+import app.morphe.extension.shared.settings.preference.ExportDiagnosticReportPreference;
+import app.morphe.extension.shared.settings.preference.ImmediateAction;
+import app.morphe.extension.shared.settings.preference.LogBufferManager;
+
+/**
+ * The preference list, built in code rather than from an XML resource so the bundle adds no
+ * resources to Facebook. A switch appears only when its patch is in this build
+ * ({@link PatchFamily}), but for the settings entry's own ({@link PatchFamily#ENTRY_SWITCHES}),
+ * which every build has, and the ones the downloads share ({@link PatchFamily#DOWNLOAD_SWITCHES}),
+ * which any download patch brings; a patch that works entirely at patch time gets a line saying so, and
+ * what Pause can't reach is listed under the Pause switch. Switches are keyed by their setting,
+ * which is how the shared fragment keeps them in sync with stored values. Every word is read from
+ * {@link L10n} in the phone's language; the product names and the address stay as they are.
+ */
+@SuppressWarnings("deprecation")
+public final class HushfacebookPreferenceFragment extends AbstractPreferenceFragment
+        implements ReleaseCheck.Listener {
+    /** The repository as a link, and as a person reads it. ExtensionHostsTest reads the link. */
+    static final String SOURCE_URL = "https://github.com/SysAdminDoc/Hushfacebook";
+    static final String SOURCE_ADDRESS = SOURCE_URL.substring(SOURCE_URL.indexOf("://") + 3);
+    /** The English of the row listing what Pause can't reach, and its key in {@link L10n}. */
+    static final String STAYS_WHILE_PAUSED = "Stays in while paused";
+    /** The Check now row's key. It stores nothing: no setting has this name. */
+    static final String CHECK_NOW = "action_check_for_release";
+
+    /** Thrown by the next initialize() and then cleared: how a test reaches the recovery page. */
+    static volatile RuntimeException failNextInitialization;
+
+    /** The first row, which says whether Hushfacebook runs now and whether the next start changes that. */
+    @Nullable
+    private Preference statusCard;
+
+    /** The row that asks GitHub for the newest release now, and says what the last try found. */
+    @Nullable
+    private Preference checkNowRow;
+
+    /** Where a settings file waiting on the person's answer is kept across the page being rebuilt. */
+    static final String PENDING_IMPORT_STATE = "hushfacebook_pending_import";
+
+    /**
+     * A settings file that was read and waits on the person's answer, as
+     * {@link SettingsBackup.Snapshot#toBundle()} wrote it, or null.
+     */
+    @Nullable
+    Bundle pendingImport;
+
+    /** The preview of {@link #pendingImport} while it's on screen. */
+    @Nullable
+    AlertDialog importPreview;
+
+    /**
+     * Where the list was before the last section jump, as its first visible position and that row's
+     * top, which Back goes back to once; null when there's been no jump since.
+     */
+    @Nullable
+    int[] beforeJump;
+
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        if (savedInstanceState != null) pendingImport = savedInstanceState.getBundle(PENDING_IMPORT_STATE);
+        super.onCreate(savedInstanceState);
+    }
+
+    @Override
+    public void onViewCreated(View view, Bundle savedInstanceState) {
+        super.onViewCreated(view, savedInstanceState);
+        ListView list = view.findViewById(android.R.id.list);
+        if (list != null) {
+            list.setDivider(null);
+            list.setDividerHeight(0);
+            // From the context, not from what initialize() stores: a page whose initialize() failed
+            // before it got that far kept an earlier screen's colours, or none, and a light Material
+            // You error page drew its dark message on black.
+            ScreenColors colors = ScreenColors.forScreen(getContext());
+            list.setBackgroundColor(colors == null ? Color.BLACK : colors.background);
+        }
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        SettingsBackupPreference.onPageResumed(this);
+    }
+
+    @Override
+    public void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (pendingImport != null) outState.putBundle(PENDING_IMPORT_STATE, pendingImport);
+    }
+
+    @Override
+    public void onDestroyView() {
+        // The preview is drawn over this page's window. It stays unanswered, and the page that
+        // replaces this one shows it again.
+        SettingsBackupPreference.closePreview(this);
+        ReleaseCheck.unwatch(this);
+        super.onDestroyView();
+    }
+
+    /** A release check ended: the card and the Check now row say what it found. */
+    @Override
+    public void releaseCheckFinished() {
+        Context context = getContext();
+        if (context == null) return;
+        if (statusCard != null) showStatus(statusCard, context);
+        if (checkNowRow != null) checkNowRow.setSummary(ReleaseCheck.checkNowSummary());
+    }
+
+    /**
+     * The file pickers' answers. Android finds this page by the name the framework gave it when
+     * the picker was opened, and a page rebuilt while the picker was up is given the same name.
+     */
+    @Override
+    public void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (SettingsBackupPreference.onResult(this, requestCode, resultCode, data)) return;
+        FontFilePreference.onResult(this, requestCode, resultCode, data);
+    }
+
+    /** Shows what the switches are saved as, after an import wrote them. */
+    void refreshSwitches() {
+        updateUIToSettingValues();
+    }
+
+    @Override
+    protected void initialize() {
+        RuntimeException fault = failNextInitialization;
+        if (fault != null) {
+            failNextInitialization = null;
+            throw fault;
+        }
+        // Loads the switches before the shared fragment syncs them to the screen.
+        Settings.HIDE_SPONSORED_POSTS.get();
+
+        // Every row inflates with the theme of the context it was built with. Facebook's activity
+        // theme is light, so its near-black primary text vanished on this screen's black background
+        // on a phone (2026-09-24). The rows get a dark Material theme instead, or with the Material
+        // You theme in the build, the phone's dark or light one in its wallpaper colours.
+        ScreenColors.shown = ScreenColors.forScreen(getContext());
+        Context context = themed(getContext());
+        PreferenceScreen screen = getPreferenceManager().createPreferenceScreen(context);
+        setPreferenceScreen(screen);
+
+        screen.addPreference(statusCard(context));
+        screen.addPreference(jumpRow(context));
+        // The export row below reads these; registering twice keeps one.
+        PatchFamily.registerDiagnostics();
+        LogBufferManager.registerReportSection(ReleaseCheck.REPORT);
+        Set<PatchFamily> build = PatchFamily.inThisBuild();
+
+        if (build.contains(PatchFamily.START_TAB) || build.contains(PatchFamily.MARKETPLACE_ONLY)) {
+            // First: it's what happens before anything the other rows change comes on screen.
+            PreferenceCategory opening = category(screen, L10n.t("Opening Facebook"));
+            if (build.contains(PatchFamily.MARKETPLACE_ONLY)) {
+                // Facebook builds the tab bar once, and the hook is asked then and not again.
+                opening.addPreference(toggle(context, Settings.MARKETPLACE_ONLY, L10n.t("Marketplace only"),
+                        L10n.t("The tab bar keeps Marketplace, Notifications and your profile or Menu, and "
+                                + "Facebook opens on Marketplace. Home with the news feed, Video, Friends and the "
+                                + "other tabs go. Notifications and links still open where they lead.") + " "
+                                + L10n.t("The switch takes effect when Facebook restarts.")));
+            }
+            if (build.contains(PatchFamily.START_TAB)) {
+                opening.addPreference(toggle(context, Settings.OPEN_ON_CHOSEN_TAB, L10n.t("Open on a chosen tab"),
+                        L10n.t("Starting Facebook from its icon opens the tab chosen below instead of Facebook's usual "
+                                + "one. Notifications and links still open where they lead.")));
+                opening.addPreference(startTabRow(context));
+            }
+        }
+
+        if (build.contains(PatchFamily.SPONSORED_POSTS) || build.contains(PatchFamily.SUGGESTED_POSTS)
+                || build.contains(PatchFamily.STORIES_TRAY) || build.contains(PatchFamily.FEED_REELS)
+                || build.contains(PatchFamily.RETURN_REFRESH)
+                || build.contains(PatchFamily.AI_DETECTED_POSTS)
+                || build.contains(PatchFamily.SPONSORED_PROFILE_POSTS)
+                || build.contains(PatchFamily.POST_WORDS)) {
+            PreferenceCategory feed = category(screen, L10n.t("News feed"));
+            if (build.contains(PatchFamily.SPONSORED_POSTS)) {
+                feed.addPreference(toggle(context, Settings.HIDE_SPONSORED_POSTS, L10n.t("Hide sponsored posts"),
+                        L10n.t("Paid ads in the feed. They're dropped before Facebook adds them, so no gap is left.")));
+                feed.addPreference(toggle(context, Settings.HIDE_PROMOTED_POSTS, L10n.t("Hide promoted posts"),
+                        L10n.t("Posts Facebook files as promotions rather than as ads.")));
+            }
+            // Profiles have no section of their own; their ads sit with the feed's.
+            if (build.contains(PatchFamily.SPONSORED_PROFILE_POSTS)) {
+                feed.addPreference(toggle(context, Settings.HIDE_SPONSORED_PROFILE_POSTS,
+                        L10n.t("Hide sponsored profile posts"),
+                        L10n.t("Ads between the posts on someone's profile or a Page. Their own posts stay.")));
+            }
+            if (build.contains(PatchFamily.SUGGESTED_POSTS)) {
+                feed.addPreference(toggle(context, Settings.HIDE_SUGGESTED_POSTS,
+                        L10n.t("Hide page suggestions and Facebook's own promos"),
+                        L10n.t("\"Pages you may like\" cards and the cards Facebook uses to push its own features. "
+                                + "In-feed surveys go too.")));
+                feed.addPreference(toggle(context, Settings.HIDE_SUGGESTED_FOR_YOU,
+                        L10n.t("Hide \"Suggested for you\" posts"),
+                        L10n.t("Posts Facebook slips into your feed from people and pages you don't follow and groups you haven't joined.")));
+                feed.addPreference(toggle(context, Settings.HIDE_PEOPLE_YOU_MAY_KNOW,
+                        L10n.t("Hide \"People you may know\""),
+                        L10n.t("The row of friend suggestions between posts, and the one on your own profile.")));
+                feed.addPreference(toggle(context, Settings.HIDE_SUGGESTED_GROUPS,
+                        L10n.t("Hide suggested groups"),
+                        L10n.t("The row of groups to join between posts, with its Discover more groups button. "
+                                + "Posts from groups you're in stay.")));
+                feed.addPreference(toggle(context, Settings.HIDE_STORIES_YOU_MIGHT_LIKE,
+                        L10n.t("Hide \"Stories you might like\""),
+                        L10n.t("The row of Stories from people you aren't connected to that Facebook puts between "
+                                + "posts. Your friends' Stories and the Stories tray stay.")));
+            }
+            if (build.contains(PatchFamily.STORIES_TRAY)) {
+                // Facebook builds the feed's adapters once, when the feed is set up, and the tray is
+                // one of them. The hook is asked then and not again, so a change waits for a restart.
+                feed.addPreference(toggle(context, Settings.HIDE_STORIES_TRAY, L10n.t("Hide the Stories tray"),
+                        L10n.t("The row of stories at the top of the feed, Create story included.") + " "
+                                + L10n.t("The switch takes effect when Facebook restarts.")));
+            }
+            if (build.contains(PatchFamily.FEED_REELS)) {
+                feed.addPreference(toggle(context, Settings.HIDE_FEED_REELS, L10n.t("Hide Reels in the feed"),
+                        L10n.t("The rows of reels between posts, and the reels Facebook adds where your feed ends.")));
+            }
+            if (build.contains(PatchFamily.RETURN_REFRESH)) {
+                feed.addPreference(toggle(context, Settings.BLOCK_RETURN_REFRESH,
+                        L10n.t("Keep feed position on return"),
+                        L10n.t("Returning to Facebook within ten minutes keeps your place. Pull to refresh still works.")));
+            }
+            if (build.contains(PatchFamily.AI_DETECTED_POSTS)) {
+                feed.addPreference(toggle(context, Settings.HIDE_AI_DETECTED_POSTS, L10n.t("Hide AI-detected posts"),
+                        L10n.t("Posts that Facebook's own detection marks as made with AI. A post that only its "
+                                + "creator labelled as AI stays. It's off by default because it hasn't been tested "
+                                + "on a real feed yet.")));
+                feed.addPreference(toggle(context, Settings.HIDE_AI_LABELLED_POSTS,
+                        L10n.t("Also hide posts labelled as AI"),
+                        L10n.t("Posts whose creator marked them as made with AI. Facebook puts its AI label next to "
+                                + "the name on these as well as on the posts its detection found, and with this on, "
+                                + "both kinds go. It's off by default because it hasn't been tested on a real feed "
+                                + "yet.")));
+            }
+            if (build.contains(PatchFamily.POST_WORDS)) {
+                feed.addPreference(toggle(context, Settings.HIDE_POSTS_WITH_WORDS,
+                        L10n.t("Hide posts with words you choose"),
+                        L10n.t("Posts whose text has a word or phrase from your list below. A post with a word from "
+                                + "your keep list stays, and so does a post with no text. Your words only leave the "
+                                + "phone in a settings file you export.")));
+                feed.addPreference(wordsRow(context, Settings.HIDDEN_WORDS, true));
+                feed.addPreference(wordsRow(context, Settings.KEPT_WORDS, false));
+            }
+        }
+
+        if (build.contains(PatchFamily.SPONSORED_STORIES) || build.contains(PatchFamily.SUGGESTED_STORIES)
+                || build.contains(PatchFamily.STORY_AUTO_ADVANCE) || build.contains(PatchFamily.STORY_DOWNLOAD)) {
+            PreferenceCategory stories = category(screen, L10n.t("Stories"));
+            if (build.contains(PatchFamily.SPONSORED_STORIES)) {
+                stories.addPreference(toggle(context, Settings.HIDE_SPONSORED_STORIES, L10n.t("Hide sponsored stories"),
+                        L10n.t("Ad cards between the stories people posted.")));
+            }
+            if (build.contains(PatchFamily.SUGGESTED_STORIES)) {
+                // The tray's buckets are filtered as each answer of its fetch comes in, so a change
+                // shows when Facebook next loads the tray, not on the tray already drawn.
+                stories.addPreference(toggle(context, Settings.HIDE_SUGGESTED_STORIES,
+                        L10n.t("Hide suggested stories"),
+                        L10n.t("Stories in the tray from people and Pages you don't follow, the ones marked Suggested. "
+                                + "Your friends' stories and the Pages you follow stay. A change shows the next time "
+                                + "Facebook loads the tray.")));
+            }
+            if (build.contains(PatchFamily.STORY_AUTO_ADVANCE)) {
+                stories.addPreference(toggle(context, Settings.BLOCK_STORY_AUTO_ADVANCE,
+                        L10n.t("Stop Story auto-advance"),
+                        L10n.t("A finished story stays on screen until you tap or swipe. Turn this off for Facebook's timing.")));
+            }
+            if (build.contains(PatchFamily.STORY_DOWNLOAD)) {
+                stories.addPreference(toggle(context, Settings.DOWNLOAD_STORIES, L10n.t("Save any story"),
+                        L10n.t("Adds Save to the menu of anyone's story, and saves at the quality set under "
+                                + "Downloads. Off or paused, only your own stories have Save, and it's "
+                                + "Facebook's own.")));
+            }
+        }
+
+        if (build.contains(PatchFamily.SPONSORED_REELS) || build.contains(PatchFamily.AI_DETECTED_POSTS)
+                || build.contains(PatchFamily.REEL_DECLUTTER) || build.contains(PatchFamily.REEL_WATCH_HISTORY)
+                || build.contains(PatchFamily.REEL_DOWNLOAD)) {
+            PreferenceCategory reels = category(screen, L10n.t("Reels and Watch"));
+            // Both reel filters work on each batch of reels as it arrives, so a change leaves the
+            // reels already loaded as they are, and the rows say so.
+            if (build.contains(PatchFamily.SPONSORED_REELS)) {
+                reels.addPreference(toggle(context, Settings.HIDE_SPONSORED_REELS, L10n.t("Hide sponsored reels"),
+                        L10n.t("Ads inside Reels, starting with the next batch Facebook loads. Banners, mid-rolls "
+                                + "and app-inserted ads stay blocked even while paused.")));
+            }
+            if (build.contains(PatchFamily.AI_DETECTED_POSTS)) {
+                reels.addPreference(toggle(context, Settings.HIDE_AI_DETECTED_REELS,
+                        L10n.t("Hide AI-detected reels and videos"),
+                        L10n.t("Reels and Watch videos that Facebook's own detection marks as made with AI, starting "
+                                + "with the next batch Facebook loads. One that only its creator labelled as AI stays. "
+                                + "It's off by default because it hasn't been tested on a real account yet.")));
+            }
+            if (build.contains(PatchFamily.REEL_DECLUTTER)) {
+                reels.addPreference(toggle(context, Settings.HIDE_REEL_CHIPS,
+                        L10n.t("Hide prompts and promos under reels"),
+                        L10n.t("Remix, Use template, Add yours and Edits buttons, plus Stars, games, partner apps "
+                                + "and outside links. The song and other labels stay.")));
+                reels.addPreference(toggle(context, Settings.HIDE_REEL_FOLLOW_BUTTON,
+                        L10n.t("Hide the Follow button on reels"),
+                        L10n.t("The Follow button next to the reel's author. You can still follow them from their profile.")));
+                reels.addPreference(toggle(context, Settings.HIDE_REEL_SOCIAL_FOOTER,
+                        L10n.t("Hide comment and reaction previews"),
+                        L10n.t("The comment Facebook previews under a reel and the bubbles of friends who reacted. "
+                                + "Open the comments to see them all.")));
+            }
+            if (build.contains(PatchFamily.REEL_WATCH_HISTORY)) {
+                reels.addPreference(toggle(context, Settings.DONT_SEND_REEL_WATCH_HISTORY,
+                        L10n.t("Don't send reel watch history"),
+                        L10n.t("Facebook stops getting the list of reels you've watched, which it uses to rank your "
+                                + "Reels feed. Nobody else sees that list. Reels you've already watched may come back "
+                                + "in the feed.")));
+            }
+            if (build.contains(PatchFamily.REEL_DOWNLOAD)) {
+                reels.addPreference(toggle(context, Settings.DOWNLOAD_REELS, L10n.t("Download button on reels"),
+                        L10n.t("A Download button in the sidebar of every reel saves it at the quality set "
+                                + "under Downloads. Off or paused, reels show only Facebook's own buttons.")));
+            }
+        }
+
+        if (build.contains(PatchFamily.DEFAULT_COMMENT_ORDER)) {
+            PreferenceCategory comments = category(screen, L10n.t("Comments"));
+            comments.addPreference(toggle(context, Settings.DEFAULT_COMMENT_ORDER, L10n.t("Default comment order"),
+                    L10n.t("Comments open in the order chosen below instead of the one Facebook picks. An order you "
+                            + "pick in a post's comments stays for that post until Facebook restarts, and links to a "
+                            + "comment keep Facebook's order.")));
+            comments.addPreference(commentOrderRow(context));
+        }
+
+        if (build.contains(PatchFamily.TAG_SUGGESTIONS)) {
+            PreferenceCategory writing = category(screen, L10n.t("Writing"));
+            writing.addPreference(toggle(context, Settings.TAG_SUGGESTIONS_ONLY_AFTER_AT,
+                    L10n.t("Tag suggestions only after @"),
+                    L10n.t("Facebook stops offering people to tag while you type ordinary words in posts and "
+                            + "comments. Typing @ still brings up the list, and what you wrote is never changed.")));
+        }
+
+        if (build.contains(PatchFamily.TAP_TO_PLAY) || build.contains(PatchFamily.RESUME_LONG_VIDEOS)
+                || build.contains(PatchFamily.BACKGROUND_PLAY)) {
+            PreferenceCategory playback = category(screen, L10n.t("Playback"));
+            if (build.contains(PatchFamily.TAP_TO_PLAY)) {
+                playback.addPreference(toggle(context, Settings.TAP_TO_PLAY, L10n.t("Tap to play"),
+                        L10n.t("Videos, reels, stories and music wait for your tap before they play. Facebook's own "
+                                + "Autoplay setting reads Off while this is on, and goes back to what you chose when "
+                                + "it's off.")));
+            }
+            if (build.contains(PatchFamily.RESUME_LONG_VIDEOS)) {
+                playback.addPreference(toggle(context, Settings.RESUME_LONG_VIDEOS, L10n.t("Resume long videos"),
+                        L10n.t("A video over two minutes long that you left partway picks up where you left it "
+                                + "the next time it plays. Drag the seek bar to start somewhere else. Reels, live "
+                                + "videos and ads start as usual.")));
+            }
+            if (build.contains(PatchFamily.BACKGROUND_PLAY)) {
+                playback.addPreference(toggle(context, Settings.KEEP_PLAYING_IN_BACKGROUND,
+                        L10n.t("Keep playing in the background"),
+                        L10n.t("A video you started with a tap keeps its sound after you leave Facebook, and its "
+                                + "notification can pause it. Swiping the notification away or taking a call stops it.")));
+            }
+        }
+
+        if (build.contains(PatchFamily.STORY_DOWNLOAD) || build.contains(PatchFamily.REEL_DOWNLOAD)
+                || build.contains(PatchFamily.VIDEO_DOWNLOAD)) {
+            PreferenceCategory downloads = category(screen, L10n.t("Downloads"));
+            if (build.contains(PatchFamily.VIDEO_DOWNLOAD)) {
+                downloads.addPreference(toggle(context, Settings.DOWNLOAD_VIDEOS, L10n.t("Download feed and Watch videos"),
+                        L10n.t("Adds \"Download to phone\" to feed and Watch video menus. Saves at the quality set "
+                                + "below. Off or paused, Facebook's menu returns.")));
+            }
+            // Every save reads it, a story's and a reel's as much as a feed video's, so it's here
+            // whichever download patch is in, above the quality it keeps within.
+            downloads.addPreference(toggle(context, Settings.DOWNLOAD_COMPATIBLE, L10n.t("Save videos other apps can open"),
+                    L10n.t("Saves videos as H.264 with AAC sound, which apps like WhatsApp accept. Facebook's sharpest "
+                            + "version is often AV1, which some apps turn down, so a video can save at a lower quality. "
+                            + "A video with no such version saves as usual.")));
+            downloads.addPreference(qualityRow(context));
+            downloads.addPreference(folderRow(context));
+            downloads.addPreference(fileNameRow(context));
+        }
+
+        if (build.contains(PatchFamily.MESSENGER_CARD)) {
+            PreferenceCategory chats = category(screen, L10n.t("Chats"));
+            chats.addPreference(toggle(context, Settings.HIDE_GET_MESSENGER_CARD, L10n.t("Hide the Get Messenger card"),
+                    L10n.t("The card at the top of Chats that asks you to get the Messenger app goes while Messenger "
+                            + "is installed. Without Messenger it stays, so you can still install it from there.")));
+        }
+
+        if (build.contains(PatchFamily.MENU_PROMOTIONS)) {
+            PreferenceCategory menu = category(screen, L10n.t("Menu"));
+            menu.addPreference(toggle(context, Settings.HIDE_MENU_UPGRADES, L10n.t("Hide Upgrades"),
+                    L10n.t("The Upgrades section and its offers leave Facebook's Menu. Settings, Help and support "
+                            + "and the rest of the Menu stay.")));
+            menu.addPreference(toggle(context, Settings.HIDE_MENU_ALSO_FROM_META, L10n.t("Hide Also from Meta"),
+                    L10n.t("The Also from Meta section leaves Facebook's Menu, with its links to Meta's other apps "
+                            + "and its ads for Meta's devices. Your own shortcuts stay.")));
+        }
+
+        if (build.contains(PatchFamily.META_AI_SEARCH) || build.contains(PatchFamily.SPONSORED_SEARCH)) {
+            PreferenceCategory search = category(screen, L10n.t("Search"));
+            if (build.contains(PatchFamily.META_AI_SEARCH)) {
+                search.addPreference(toggle(context, Settings.HIDE_META_AI_IN_SEARCH, L10n.t("Hide Meta AI in search"),
+                        L10n.t("Search results lose the Meta AI answer and the Ask Meta AI prompts, and a suggestion no "
+                                + "longer sends your search to Meta AI. People, groups, pages and posts stay, and the Meta "
+                                + "AI button still opens Meta AI.")));
+            }
+            if (build.contains(PatchFamily.SPONSORED_SEARCH)) {
+                search.addPreference(toggle(context, Settings.HIDE_SPONSORED_SEARCH_RESULTS,
+                        L10n.t("Hide sponsored search results"),
+                        L10n.t("Ads between the results when you search Facebook. What you searched for stays.")));
+            }
+        }
+
+        if (build.contains(PatchFamily.SPONSORED_MARKETPLACE)) {
+            PreferenceCategory marketplace = category(screen, L10n.t("Marketplace"));
+            marketplace.addPreference(toggle(context, Settings.HIDE_SPONSORED_MARKETPLACE_LISTINGS,
+                    L10n.t("Hide sponsored Marketplace listings"),
+                    L10n.t("Ads and boosted listings in Marketplace's feed. The other listings stay.")));
+        }
+
+        if (build.contains(PatchFamily.PROMO_NOTIFICATIONS)) {
+            PreferenceCategory notifications = category(screen, L10n.t("Notifications"));
+            notifications.addPreference(toggle(context, Settings.BLOCK_TRENDING_VIDEO_NOTIFICATIONS,
+                    L10n.t("Block trending video notifications"),
+                    L10n.t("Trending videos and the reels Facebook picked for you stop showing up in your "
+                            + "notifications.")));
+            notifications.addPreference(toggle(context, Settings.BLOCK_MEMORY_NOTIFICATIONS,
+                    L10n.t("Block memory notifications"),
+                    L10n.t("Facebook's \"On this day\" memories stop showing up in your notifications.")));
+            notifications.addPreference(toggle(context, Settings.BLOCK_BIRTHDAY_NOTIFICATIONS,
+                    L10n.t("Block birthday notifications"),
+                    L10n.t("No more reminders that it's a friend's birthday.")));
+            notifications.addPreference(toggle(context, Settings.BLOCK_HIGHLIGHT_NOTIFICATIONS,
+                    L10n.t("Block group and Page highlights"),
+                    L10n.t("Digests of what's going on in groups, Pages and creators you follow stop. Comments, "
+                            + "replies and mentions still come through.")));
+            notifications.addPreference(toggle(context, Settings.BLOCK_PEOPLE_YOU_MAY_KNOW_NOTIFICATIONS,
+                    L10n.t("Block \"People you may know\""),
+                    L10n.t("Friend suggestions stop showing up in your notifications. Friend requests still come "
+                            + "through.")));
+            notifications.addPreference(toggle(context, Settings.BLOCK_NEARBY_NOTIFICATIONS,
+                    L10n.t("Block nearby and weather notifications"),
+                    L10n.t("Alerts about places near you and about the weather stop.")));
+            notifications.addPreference(info(context, L10n.t("What always comes through"),
+                    L10n.t("Messages, friend requests, comments, mentions, calls and login alerts, and any kind "
+                            + "Hushfacebook doesn't know. Android's own settings for Facebook's notification "
+                            + "categories work too, since Facebook drops a notification whose category you turned "
+                            + "off. Facebook's server decides which categories you get, though, so they may not "
+                            + "split these kinds out.")));
+        }
+
+        if (build.contains(PatchFamily.EXTERNAL_BROWSER) || build.contains(PatchFamily.SANITIZE_SHARING_LINKS)) {
+            PreferenceCategory links = category(screen, L10n.t("Links"));
+            if (build.contains(PatchFamily.EXTERNAL_BROWSER)) {
+                links.addPreference(toggle(context, Settings.OPEN_LINKS_EXTERNALLY, L10n.t("Open links in your browser"),
+                        L10n.t("Web links leave Facebook's in-app browser. Facebook's own pages still open in the app.")));
+            }
+            if (build.contains(PatchFamily.SANITIZE_SHARING_LINKS)) {
+                links.addPreference(toggle(context, Settings.SANITIZE_SHARING_LINKS,
+                        L10n.t("Remove tracking from shared links"),
+                        L10n.t("Takes tracking tags such as mibextid off the links you share or copy. A "
+                                + "facebook.com/share/ link is made for one share, so Facebook can still trace it back to you.")));
+            }
+        }
+
+        // In every build: the release check is the settings entry's own, not a patch's. Its switch
+        // is one Pause turns off, so it sits above the Pause row with the rest.
+        PreferenceCategory updates = category(screen, L10n.t("Updates"));
+        if (build.contains(PatchFamily.UPDATE_PROMPTS)) {
+            updates.addPreference(toggle(context, Settings.STOP_UPDATE_PROMPTS, L10n.t("Stop update prompts"),
+                    L10n.t("Facebook stops asking you to update through Meta App Manager and stops having it look for one. "
+                            + "Chat promotions aimed at older versions go too. A patched build can't install Meta's updates anyway.")));
+        }
+        updates.addPreference(toggle(context, Settings.CHECK_FOR_RELEASES, L10n.t("Check for new Hushfacebook releases"),
+                L10n.t("Once a day, when Facebook starts, Hushfacebook asks GitHub for its newest release and shows it "
+                        + "at the top of this screen if it's newer. It's the only time Hushfacebook goes online for "
+                        + "itself, so it's off until you turn it on. Nothing gets downloaded.")));
+        updates.addPreference(checkNowRow(context));
+        ReleaseCheck.watch(this);
+
+        if (build.contains(PatchFamily.SYSTEM_FONT) || build.contains(PatchFamily.SYSTEM_EMOJI)) {
+            PreferenceCategory appearance = category(screen, L10n.t("Appearance"));
+            if (build.contains(PatchFamily.SYSTEM_FONT)) {
+                appearance.addPreference(toggle(context, Settings.USE_SYSTEM_FONT, L10n.t("Use the system font"),
+                        L10n.t("Facebook's text is drawn in your phone's font, or in a font file you choose below, "
+                                + "instead of Meta's own. Restart Facebook after changing this.")));
+                // The file the switch draws in, and, while one is picked, the way back to the phone's font.
+                // The way back goes in once whatever is picked, so it keeps its place right after Font file
+                // when a pick brings it back, rather than landing at the end of the section.
+                FontRow choose = new FontRow(this, context, FontFilePreference.CHOOSE);
+                choose.wayBack = new FontRow(this, context, FontFilePreference.PHONE_FONT);
+                appearance.addPreference(choose);
+                appearance.addPreference(choose.wayBack);
+                choose.show();
+            }
+            if (build.contains(PatchFamily.SYSTEM_EMOJI)) {
+                // The quick emoji picker keeps the first typeface it's given until Facebook restarts.
+                appearance.addPreference(toggle(context, Settings.USE_SYSTEM_EMOJI, L10n.t("Use the phone's emoji"),
+                        L10n.t("Emoji are drawn with your phone's own emoji font instead of Meta's. Reactions and "
+                                + "stickers don't change. Restart Facebook after changing this.")));
+            }
+        }
+
+        if (build.contains(PatchFamily.AD_PREFETCH) || build.contains(PatchFamily.AD_TELEMETRY)
+                || build.contains(PatchFamily.AUDIENCE_NETWORK) || build.contains(PatchFamily.AMOLED_THEME)
+                || build.contains(PatchFamily.MATERIAL_YOU_THEME) || build.contains(PatchFamily.RESTORE_TRUST)
+                || build.contains(PatchFamily.INSTALL_BESIDE_META_APPS)) {
+            PreferenceCategory patched = category(screen, L10n.t("Set when you patched"));
+            if (build.contains(PatchFamily.AD_PREFETCH)) {
+                patched.addPreference(info(context, L10n.t("Background ad prefetch blocked"),
+                        L10n.t("Facebook doesn't download ads or its ad model in the background.")));
+            }
+            if (build.contains(PatchFamily.AD_TELEMETRY)) {
+                patched.addPreference(info(context, L10n.t("Ad telemetry blocked"),
+                        L10n.t("No screenshot watching for ads, and no reports of which apps you install.")));
+            }
+            if (build.contains(PatchFamily.AUDIENCE_NETWORK)) {
+                patched.addPreference(info(context, L10n.t("Audience Network off"),
+                        L10n.t("Facebook doesn't serve ads to other apps on this phone.")));
+            }
+            if (build.contains(PatchFamily.AMOLED_THEME)) {
+                patched.addPreference(info(context, L10n.t("AMOLED black theme"),
+                        L10n.t("Dark mode draws black instead of dark grey. Turn on dark mode in Facebook to see it.")));
+            }
+            if (build.contains(PatchFamily.MATERIAL_YOU_THEME)) {
+                patched.addPreference(info(context, L10n.t("Material You theme"),
+                        L10n.t("Facebook dark mode and this screen use your wallpaper colours. Android 11 uses blue "
+                                + "instead. Turn on Facebook dark mode to see it.")));
+            }
+            if (build.contains(PatchFamily.RESTORE_TRUST)) {
+                patched.addPreference(info(context, L10n.t("Re-signed build fix"),
+                        L10n.t("Profiles and some Settings pages open again on this re-signed build.")));
+            }
+            if (build.contains(PatchFamily.INSTALL_BESIDE_META_APPS)) {
+                patched.addPreference(info(context, L10n.t("Room for Meta's apps"),
+                        L10n.t("Messenger, Facebook Lite, Business Suite and Workplace install beside this Facebook. "
+                                + "It gives the two permissions they share with it names of its own.")));
+            }
+            patched.addPreference(info(context, L10n.t("Changing these"),
+                    L10n.t("They're chosen in Morphe Manager when you patch, and Pause doesn't turn them off. "
+                            + "Patch again to change them.")));
+        }
+
+        // Named for its rows: the screen's own title already says Hushfacebook.
+        PreferenceCategory hushfacebook = category(screen, L10n.t("Pause, backup and diagnostics"));
+        hushfacebook.addPreference(toggle(context, BaseSettings.PAUSED, L10n.t("Pause Hushfacebook"),
+                L10n.t("From the next start, the switches above stop running and Facebook's own behaviour returns. "
+                        + "Debug logging keeps working, and your choices stay.")));
+        String stays = PatchFamily.staysWhilePausedSummary(build);
+        if (stays != null) hushfacebook.addPreference(info(context, L10n.t(STAYS_WHILE_PAUSED), stays));
+        // Morphe Manager can export the patch choices and the signing key, not these switches.
+        hushfacebook.addPreference(new BackupRow(this, context, SettingsBackupPreference.EXPORT,
+                L10n.t("Export settings"),
+                L10n.t("Save your switches and download settings to a file. Pause and Debug logging aren't included, "
+                        + "and neither is the release check.")));
+        // The preview gives a count of the switches and the download settings' new values, not
+        // each switch by name.
+        hushfacebook.addPreference(new BackupRow(this, context, SettingsBackupPreference.IMPORT,
+                L10n.t("Import settings"),
+                L10n.t("Choose a settings file. Before anything is imported, you'll see how many switches it "
+                        + "changes and any new download settings.")));
+        // Debug logging also fills the exported report and turns on error toasts (Logger).
+        hushfacebook.addPreference(toggle(context, BaseSettings.DEBUG, L10n.t("Debug logging"),
+                L10n.t("Writes what each patch does to the Android log and the diagnostic report, and shows "
+                        + "errors on screen. Leave it off unless you're reporting a problem.")));
+        // Both rows come without a title of their own: Hushfeed's gave them one from string
+        // resources that Facebook's APK doesn't have, and untitled they showed as blank rows.
+        ExportDiagnosticReportPreference export = new ExportRow(context);
+        export.setTitle(L10n.t("Export diagnostic report"));
+        export.setSummary(L10n.t("Copy a quick report or save the full one to Download/Morphe. Names, IDs, links "
+                + "and cookies are omitted."));
+        hushfacebook.addPreference(export);
+        ClearLogBufferPreference clear = new ClearRow(context);
+        clear.setTitle(L10n.t("Clear diagnostic data"));
+        clear.setClearAndUndoSummaries(L10n.t("Empties the log and the filter counts a report would include."),
+                L10n.t("Diagnostic data cleared. Tap again to put it back."));
+        hushfacebook.addPreference(clear);
+
+        PreferenceCategory about = category(screen, L10n.t("About"));
+        about.addPreference(info(context, L10n.t("Version"), L10n.f("Hushfacebook %1$s on Facebook %2$s",
+                L10n.isolate(Utils.getPatchesReleaseVersion()), L10n.isolate(Utils.getAppVersionName()))));
+
+        Preference source = new Row(context);
+        source.setTitle(L10n.t("Source code and issues"));
+        source.setSummary(SOURCE_ADDRESS);
+        source.setPersistent(false);
+        source.setOnPreferenceClickListener(p -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(SOURCE_URL)));
+            } catch (ActivityNotFoundException | SecurityException missing) {
+                // No browser, or none switched on. Uncaught, Android's exception closed Facebook.
+                Logger.printInfo(() -> "No app opened the source code link");
+                Utils.showToastLong(L10n.f("No app on this phone can open the link. The address is %1$s.",
+                        L10n.isolate(SOURCE_ADDRESS)));
+            }
+            return true;
+        });
+        about.addPreference(source);
+
+        // Section 7b asks that its notice reach the person using the software, and a file in the
+        // repository does not reach them.
+        Preference licenses = new Row(context);
+        licenses.setTitle(L10n.t("Licenses"));
+        licenses.setSummary(L10n.t("GPL-3.0, with the notices of the projects this is built on"));
+        licenses.setPersistent(false);
+        licenses.setOnPreferenceClickListener(p -> {
+            showNotice(context);
+            return true;
+        });
+        about.addPreference(licenses);
+    }
+
+    /**
+     * Straight to one section. The page is long enough that reaching Downloads took several screens
+     * of swiping on a phone (2026-09-26), so two taps reach any section from the top, and Back goes
+     * back once to where the list was.
+     */
+    private Preference jumpRow(Context context) {
+        Row row = new Row(context);
+        row.setKey("action_jump_to_section");
+        row.setPersistent(false);
+        row.setTitle(L10n.t("Jump to a section"));
+        row.setSummary(L10n.t("Go straight to one group of settings. Back returns to where you were."));
+        row.setOnPreferenceClickListener(p -> {
+            showSections(context);
+            return true;
+        });
+        return row;
+    }
+
+    /** The page's section titles in the order they're on the page; a tap on one goes there. */
+    void showSections(Context context) {
+        List<Preference> sections = sections();
+        CharSequence[] titles = new CharSequence[sections.size()];
+        for (int i = 0; i < titles.length; i++) titles[i] = sections.get(i).getTitle();
+        ScreenColors.dialog(new AlertDialog.Builder(context)
+                .setTitle(L10n.t("Jump to a section"))
+                .setItems(titles, (dialog, which) -> jumpTo(sections.get(which)))
+                .setNegativeButton(L10n.t("Cancel"), null)
+                .show());
+    }
+
+    /** The section headings on the page, in order. */
+    List<Preference> sections() {
+        List<Preference> sections = new ArrayList<>();
+        PreferenceScreen screen = getPreferenceScreen();
+        for (int i = 0; screen != null && i < screen.getPreferenceCount(); i++) {
+            Preference preference = screen.getPreference(i);
+            if (preference instanceof PreferenceCategory) sections.add(preference);
+        }
+        return sections;
+    }
+
+    /**
+     * Scrolls [section]'s heading to the top of the list, and remembers where the list was for
+     * Back. Looked up in the list's own adapter, so it lands right however the page is flattened.
+     */
+    boolean jumpTo(Preference section) {
+        ListView list = listView();
+        if (list == null || list.getAdapter() == null) return false;
+        for (int position = 0; position < list.getAdapter().getCount(); position++) {
+            if (list.getAdapter().getItem(position) != section) continue;
+            View first = list.getChildAt(0);
+            beforeJump = new int[] {list.getFirstVisiblePosition(), first == null ? 0 : first.getTop()};
+            list.setSelectionFromTop(position, 0);
+            return true;
+        }
+        return false;
+    }
+
+    /** Back after a jump: the list goes back to where it was, once, and the page stays open. */
+    boolean backFromJump() {
+        int[] before = beforeJump;
+        if (before == null) return false;
+        beforeJump = null;
+        ListView list = listView();
+        if (list == null) return false;
+        list.setSelectionFromTop(before[0], before[1]);
+        return true;
+    }
+
+    @Nullable
+    private ListView listView() {
+        View view = getView();
+        return view == null ? null : view.findViewById(android.R.id.list);
+    }
+
+    /**
+     * The first row: whether Hushfacebook is on, and why not when it isn't. Paused by safe mode or
+     * the marker file, a tap turns it back on from the next start.
+     */
+    private Preference statusCard(Context context) {
+        Row card = new Row(context);
+        card.setPersistent(false);
+        ScreenColors colors = ScreenColors.shown;
+        boolean paused = HushfacebookPause.isPaused();
+        int fill = paused
+                ? (colors == null ? 0xFF858D9C : colors.switchOff)
+                : (colors == null ? 0xFF1769E0 : colors.accent);
+        int diameter = Math.round(40 * context.getResources().getDisplayMetrics().density);
+        Bitmap mark = Bitmap.createBitmap(diameter, diameter, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(mark);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(fill);
+        canvas.drawRoundRect(0, 0, diameter, diameter, diameter / 5f, diameter / 5f, paint);
+        paint.setColor(colors == null ? Color.WHITE : colors.onAccent);
+        if (paused) {
+            canvas.drawRoundRect(diameter * .32f, diameter * .27f, diameter * .43f, diameter * .73f,
+                    diameter * .05f, diameter * .05f, paint);
+            canvas.drawRoundRect(diameter * .57f, diameter * .27f, diameter * .68f, diameter * .73f,
+                    diameter * .05f, diameter * .05f, paint);
+        } else {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(diameter / 10f);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            Path check = new Path();
+            check.moveTo(diameter * .24f, diameter * .52f);
+            check.lineTo(diameter * .43f, diameter * .70f);
+            check.lineTo(diameter * .77f, diameter * .32f);
+            canvas.drawPath(check, paint);
+        }
+        card.setIcon(new BitmapDrawable(context.getResources(), mark));
+        statusCard = card;
+        if (!paused) {
+            card.setTitle(L10n.t("Hushfacebook is on"));
+            card.setSelectable(false);
+            showStatus(card, context);
+            return card;
+        }
+        card.setTitle(L10n.t("Hushfacebook is paused"));
+        showStatus(card, context);
+        // A tap acts at once, taking the pause off the next start, and the card says so in words.
+        card.actsAtOnce = true;
+        card.setOnPreferenceClickListener(p -> {
+            boolean markerGone = HushfacebookPause.turnBackOn(context);
+            Preference pause = findPreference(BaseSettings.PAUSED.key);
+            if (pause instanceof SwitchPreference) ((SwitchPreference) pause).setChecked(false);
+            if (markerGone) {
+                showStatus(card, context);
+            } else {
+                card.setSummary(L10n.f("The file %1$s couldn't be removed. Delete it from %2$s to turn Hushfacebook back on.",
+                        L10n.isolate(HushfacebookPause.MARKER_FILE_NAME),
+                        L10n.isolate(markerFolder(context.getPackageName()))));
+            }
+            return true;
+        });
+        return card;
+    }
+
+    /**
+     * The card's line under its title: this start's state, and the next start's when a change on
+     * this screen makes it differ. Pause switched on said "Hushfacebook is on" and nothing more,
+     * and Pause switched back on after a tap on the card still said it turns back on at restart.
+     * A newer release the release check found goes on a line of its own under that, paused or
+     * not: a newer release can be the fix for what a pause is working around.
+     */
+    private void showStatus(Preference card, Context context) {
+        boolean pausedNext = HushfacebookPause.pausesNextStart(context);
+        String status;
+        if (!HushfacebookPause.isPaused()) {
+            String version = L10n.f("Version %1$s for Facebook %2$s",
+                    L10n.isolate(Utils.getPatchesReleaseVersion()), L10n.isolate(Utils.getAppVersionName()));
+            status = pausedNext ? version + " " + L10n.t("Hushfacebook pauses when Facebook restarts.") : version;
+        } else if (pausedNext) {
+            status = pausedSummary(HushfacebookPause.reason(), context.getPackageName())
+                    + " " + L10n.t("Tap to turn it back on.");
+        } else {
+            status = L10n.t("Hushfacebook turns back on when Facebook restarts.");
+        }
+        String release = ReleaseCheck.statusLine();
+        card.setSummary(release == null ? status : status + "\n" + release);
+    }
+
+    /**
+     * Asks GitHub for the newest release now, and says what the last try found. The tap is the
+     * request for that one check, so it runs with the switch off too.
+     */
+    private Preference checkNowRow(Context context) {
+        Row row = new Row(context);
+        row.setKey(CHECK_NOW);
+        row.setTitle(L10n.t("Check now"));
+        row.setPersistent(false);
+        // The tap starts the check and the row says how it went: nothing opens, so no chevron.
+        row.actsAtOnce = true;
+        row.setSummary(ReleaseCheck.checkNowSummary());
+        row.setOnPreferenceClickListener(p -> {
+            if (!ReleaseCheck.checkNow()) Utils.showToastLong(L10n.t("Couldn't start that. Try again in a moment."));
+            p.setSummary(ReleaseCheck.checkNowSummary());
+            return true;
+        });
+        checkNowRow = row;
+        return row;
+    }
+
+    @Override
+    protected void onRestartPendingChanged() {
+        Preference card = statusCard;
+        Context context = getContext();
+        if (card != null && context != null) showStatus(card, context);
+    }
+
+    /**
+     * Why this start runs paused, what a pause does and doesn't reach, and that nothing the reader
+     * saved has changed.
+     */
+    static String pausedSummary(HushfacebookPause.Reason reason, String packageName) {
+        String why;
+        switch (reason) {
+            case CRASH_LOOP:
+                // Only a crash, a native crash or a hang counts toward safe mode (HushfacebookPause).
+                why = L10n.t("Facebook crashed or froze within a minute of starting three times in a row, so "
+                        + "Hushfacebook paused itself.");
+                break;
+            case MARKER_FILE:
+                why = L10n.f("A file named %1$s in %2$s paused Hushfacebook.",
+                        L10n.isolate(HushfacebookPause.MARKER_FILE_NAME), L10n.isolate(markerFolder(packageName)));
+                break;
+            default:
+                why = L10n.t("You paused Hushfacebook.");
+                break;
+        }
+        return why + " " + L10n.t("Every switch but Debug logging acts as if it were off, and what was set when you "
+                + "patched stays in. Your settings stay as they are.");
+    }
+
+    /**
+     * Where the marker file goes, the way a file manager shows it: the app's own files folder, not
+     * the folder above it, which is the one a person finds first.
+     */
+    static String markerFolder(String packageName) {
+        return "Android/data/" + packageName + "/files";
+    }
+
+    /**
+     * The theme every row and dialog on this screen is built with, over Facebook's own: dark
+     * Material, or with the Material You theme in the build, the phone's dark or light setting.
+     */
+    static Context themed(Context base) {
+        return new ContextThemeWrapper(base, ScreenColors.themeFor(base));
+    }
+
+    /** The recovery page draws on the same page as the rows, so it gets the same theme. */
+    @Override
+    protected Context pageContext(Activity activity) {
+        return themed(activity);
+    }
+
+    @Override
+    protected ErrorActionStyler errorActionStyler() {
+        return ScreenColors::recoveryAction;
+    }
+
+    private static PreferenceCategory category(PreferenceScreen screen, String title) {
+        PreferenceCategory category = new Heading(screen.getContext());
+        category.setTitle(title);
+        screen.addPreference(category);
+        return category;
+    }
+
+    static SwitchPreference toggle(Context context, BooleanSetting setting, String title, String summary) {
+        SwitchPreference preference = new Toggle(context);
+        preference.setKey(setting.key);
+        preference.setTitle(title);
+        preference.setSummary(summary);
+        return preference;
+    }
+
+    /**
+     * The quality a video save asks for. The list's values are the setting's own names, which is
+     * what the shared page syncs a list by, and the summary says what the choice does.
+     */
+    static QualityRow qualityRow(Context context) {
+        QualityRow row = new QualityRow(context);
+        row.setKey(Settings.DOWNLOAD_QUALITY.key);
+        row.setTitle(L10n.t("Download quality"));
+        row.setDialogTitle(L10n.t("Download quality"));
+        // A list's dialog keeps DialogPreference's Cancel, which Android fills in the activity's
+        // language unless it's set here, as the folder and file name rows' are.
+        row.setNegativeButtonText(L10n.t("Cancel"));
+        DownloadQuality[] qualities = DownloadQuality.values();
+        CharSequence[] entries = new CharSequence[qualities.length];
+        CharSequence[] values = new CharSequence[qualities.length];
+        for (int i = 0; i < qualities.length; i++) {
+            entries[i] = qualityLabel(qualities[i]);
+            values[i] = qualities[i].name();
+        }
+        row.setEntries(entries);
+        row.setEntryValues(values);
+        row.setValue(Settings.DOWNLOAD_QUALITY.savedValue().name());
+        return row;
+    }
+
+    /** What the list shows for [quality]: a word for the two ends, the label itself between them. */
+    static String qualityLabel(DownloadQuality quality) {
+        switch (quality) {
+            case BEST:
+                return L10n.t("Best");
+            case SMALLEST:
+                return L10n.t("Smallest");
+            default:
+                return L10n.isolate(quality.ceilingLabel());
+        }
+    }
+
+    /**
+     * What a save does with [quality], for the row's summary. A cap takes the best rendition at or
+     * under it, and only a video with nothing that low goes above it ({@link DownloadQuality}), so
+     * the sentence names both directions: "the closest quality" alone read as 1080p beating 240p
+     * under a 720p cap, and the save picks 240p.
+     */
+    static String qualitySummary(DownloadQuality quality) {
+        switch (quality) {
+            case BEST:
+                return L10n.t("Each video saves at the best quality the player streams.");
+            case SMALLEST:
+                return L10n.t("Each video saves at its lowest quality, for the smallest file.");
+            default:
+                return L10n.f("Each video saves at %1$s or the closest quality below it. A video with nothing "
+                        + "that low saves at the closest quality above.", L10n.isolate(quality.ceilingLabel()));
+        }
+    }
+
+    /**
+     * The tab a start from the launcher icon opens on. Like the quality row, its values are the
+     * setting's own names and its summary says what the choice does.
+     */
+    static StartTabRow startTabRow(Context context) {
+        StartTabRow row = new StartTabRow(context);
+        row.setKey(Settings.START_TAB.key);
+        row.setTitle(L10n.t("Tab to open on"));
+        row.setDialogTitle(L10n.t("Tab to open on"));
+        // Android's own Cancel follows the activity's language, as the quality row's did.
+        row.setNegativeButtonText(L10n.t("Cancel"));
+        StartTab[] tabs = StartTab.values();
+        CharSequence[] entries = new CharSequence[tabs.length];
+        CharSequence[] values = new CharSequence[tabs.length];
+        for (int i = 0; i < tabs.length; i++) {
+            entries[i] = tabLabel(tabs[i]);
+            values[i] = tabs[i].name();
+        }
+        row.setEntries(entries);
+        row.setEntryValues(values);
+        row.setValue(Settings.START_TAB.savedValue().name());
+        return row;
+    }
+
+    /** What the list, its summary and an import's preview call [tab]: the tab's name in Facebook. */
+    static String tabLabel(StartTab tab) {
+        switch (tab) {
+            case HOME:
+                return L10n.t("Home");
+            case FEEDS:
+                return L10n.t("Feeds");
+            case VIDEO:
+                return L10n.t("Video");
+            case FRIENDS:
+                return L10n.t("Friends");
+            case NOTIFICATIONS:
+                return L10n.t("Notifications");
+            case MENU:
+                return L10n.t("Menu");
+            default:
+                return L10n.t("Marketplace");
+        }
+    }
+
+    /**
+     * What a start does with [tab], for the row's summary. Facebook opens Home for a tab the
+     * account's tab bar hasn't got, so the summary says so rather than promise the tab.
+     */
+    static String startTabSummary(StartTab tab) {
+        return L10n.f("Facebook opens on %1$s. If your tab bar doesn't have it, Facebook opens on Home.",
+                tabLabel(tab));
+    }
+
+    /**
+     * The order comment sheets ask for. Like the start tab row, its values are the setting's own
+     * names and its summary says what the choice does.
+     */
+    static CommentOrderRow commentOrderRow(Context context) {
+        CommentOrderRow row = new CommentOrderRow(context);
+        row.setKey(Settings.COMMENT_ORDER.key);
+        row.setTitle(L10n.t("Comment order"));
+        row.setDialogTitle(L10n.t("Comment order"));
+        // Android's own Cancel follows the activity's language, as the other lists' did.
+        row.setNegativeButtonText(L10n.t("Cancel"));
+        CommentOrder[] orders = CommentOrder.values();
+        CharSequence[] entries = new CharSequence[orders.length];
+        CharSequence[] values = new CharSequence[orders.length];
+        for (int i = 0; i < orders.length; i++) {
+            entries[i] = commentOrderLabel(orders[i]);
+            values[i] = orders[i].name();
+        }
+        row.setEntries(entries);
+        row.setEntryValues(values);
+        row.setValue(Settings.COMMENT_ORDER.savedValue().name());
+        return row;
+    }
+
+    /** What the list and its summary call [order]: the name Facebook's own sort menu gives it. */
+    static String commentOrderLabel(CommentOrder order) {
+        switch (order) {
+            case MOST_RELEVANT:
+                return L10n.t("Most relevant");
+            case NEWEST:
+                return L10n.t("Newest");
+            case ALL_COMMENTS:
+                return L10n.t("All comments");
+            default:
+                return L10n.t("Facebook's choice");
+        }
+    }
+
+    /**
+     * What a comment sheet does with [order], for the row's summary. Facebook answers with the
+     * order it used and its menu shows that one, so the summary names the menu, and says the post
+     * has to offer the order rather than promise it.
+     */
+    static String commentOrderSummary(CommentOrder order) {
+        if (order == CommentOrder.FACEBOOK) {
+            return L10n.t("Comments open in the order Facebook picks, which is usually Most relevant.");
+        }
+        return L10n.f("A post's comments open with %1$s picked in their sort menu, where the post offers it.",
+                commentOrderLabel(order));
+    }
+
+    /** The quality, start tab and comment order rows' summaries are sentences of their own rather than the chosen entry. */
+    @Override
+    protected void updateListPreferenceSummary(ListPreference listPreference, Setting<?> setting) {
+        if (listPreference instanceof QualityRow) {
+            ((QualityRow) listPreference).showSummary();
+        } else if (listPreference instanceof StartTabRow) {
+            ((StartTabRow) listPreference).showSummary();
+        } else if (listPreference instanceof CommentOrderRow) {
+            ((CommentOrderRow) listPreference).showSummary();
+        } else {
+            super.updateListPreferenceSummary(listPreference, setting);
+        }
+    }
+
+    /**
+     * The folder every save goes to. What's typed is cleaned before it's kept, so the row, the
+     * setting and the next save all show the one folder name the save will use.
+     */
+    static FolderRow folderRow(Context context) {
+        FolderRow row = new FolderRow(context);
+        row.setKey(Settings.SAVE_FOLDER.key);
+        row.setTitle(L10n.t("Save folder"));
+        row.setDialogTitle(L10n.t("Save folder"));
+        row.setDialogMessage(L10n.f("Choose a folder name under Movies and Pictures. Invalid characters become "
+                + "underscores. Leave it blank to use the default folder, %1$s.", L10n.isolate(SaveFolder.DEFAULT)));
+        row.setPositiveButtonText(L10n.t("Save"));
+        // Unset, Android fills in its own Cancel in the activity's language, which can differ
+        // from Facebook's, and the dialog read "Speichern" next to "Cancel".
+        row.setNegativeButtonText(L10n.t("Cancel"));
+        EditText field = row.getEditText();
+        field.setSingleLine(true);
+        field.setHint(L10n.t("Folder name"));
+        row.setText(Settings.SAVE_FOLDER.savedValue());
+        row.setOnPreferenceChangeListener((preference, typed) -> {
+            String raw = typed == null ? "" : typed.toString();
+            String clean = SaveFolder.sanitize(raw);
+            if (clean.equals(raw)) return true;
+            // Keeps the clean name in place of what was typed. The store changes, and the shared
+            // page reads the setting from the row as it does for any change.
+            ((FolderRow) preference).setText(clean);
+            Utils.showToastShort(L10n.f("Folder set to %1$s.", L10n.isolate(clean)));
+            return false;
+        });
+        return row;
+    }
+
+    /**
+     * The name every saved video gets, next to the folder it goes to. What's typed is cleaned the
+     * way the folder is, and held to the gallery's naming, so the row, the setting and the next
+     * save all show the one template the save will use.
+     */
+    static FileNameRow fileNameRow(Context context) {
+        FileNameRow row = new FileNameRow(context);
+        row.setKey(Settings.FILENAME_TEMPLATE.key);
+        row.setTitle(L10n.t("Video file name"));
+        row.setDialogTitle(L10n.t("Video file name"));
+        row.setDialogMessage(L10n.f("%1$s becomes the date and time of the save, %2$s the video's number on "
+                        + "Facebook, %3$s who posted it and %4$s the day it was posted. What a save doesn't know is "
+                        + "left out, and a name with none of these gets the date added. When the name is already in "
+                        + "the folder, the time of the save goes on the end. Invalid characters become underscores. "
+                        + "Leave it blank to use the default, %5$s.",
+                L10n.isolate(FileNameTemplate.DATE), L10n.isolate(FileNameTemplate.VIDEO_ID),
+                L10n.isolate(FileNameTemplate.OWNER), L10n.isolate(FileNameTemplate.POSTED),
+                L10n.isolate(FileNameTemplate.DEFAULT)));
+        row.setPositiveButtonText(L10n.t("Save"));
+        // Android's own Cancel follows the activity's language, as the folder row's did.
+        row.setNegativeButtonText(L10n.t("Cancel"));
+        EditText field = row.getEditText();
+        field.setSingleLine(true);
+        field.setHint(L10n.t("File name"));
+        row.setText(Settings.FILENAME_TEMPLATE.savedValue());
+        row.setOnPreferenceChangeListener((preference, typed) -> {
+            String raw = typed == null ? "" : typed.toString();
+            String clean = FileNameTemplate.sanitize(raw);
+            if (clean.equals(raw)) return true;
+            // Keeps the clean template in place of what was typed, as the folder row does.
+            ((FileNameRow) preference).setText(clean);
+            Utils.showToastShort(L10n.f("File name set to %1$s.", L10n.isolate(clean)));
+            return false;
+        });
+        return row;
+    }
+
+    /** "Videos are named FB_VID_{date}. Photos keep Facebook's own FB_IMG_ names." for [template]. */
+    static String fileNameSummary(String template) {
+        return L10n.f("Videos are named %1$s. Photos keep Facebook's own %2$s names.",
+                L10n.isolate(template), L10n.isolate(FileNameTemplate.PHOTO_PREFIX));
+    }
+
+    /** "Videos go to Movies/Clips and photos to Pictures/Clips." for the folder [leaf]. */
+    static String folderSummary(String leaf) {
+        String videos = Environment.DIRECTORY_MOVIES + "/" + leaf;
+        String photos = Environment.DIRECTORY_PICTURES + "/" + leaf;
+        return L10n.f("Videos go to %1$s and photos to %2$s.", L10n.isolate(videos), L10n.isolate(photos));
+    }
+
+    /**
+     * One of the word filter's two lists: the words that hide a post ([hides]), or the ones that keep
+     * it. What's typed is cleaned before it's kept, one phrase per line within the bounds
+     * {@link PostWords} holds every list to, so the row, the setting and the filter all read the
+     * same phrases. A toast says how many lines were left out, never which.
+     */
+    static WordsRow wordsRow(Context context, StringSetting setting, boolean hides) {
+        WordsRow row = new WordsRow(context, hides);
+        row.setKey(setting.key);
+        String title = hides ? L10n.t("Words to hide") : L10n.t("Words that keep a post");
+        row.setTitle(title);
+        row.setDialogTitle(title);
+        row.setDialogMessage(hides
+                ? L10n.f("One word or phrase per line, up to %1$d, each %2$d to %3$d characters long. Capital "
+                        + "letters don't matter, and a phrase matches anywhere in a post's text, inside longer "
+                        + "words too.", PostWords.MAX_PHRASES, PostWords.MIN_LENGTH, PostWords.MAX_LENGTH)
+                : L10n.f("A post with any of these stays, even when it also has a word to hide. One per line, up "
+                        + "to %1$d, each %2$d to %3$d characters long.", PostWords.MAX_PHRASES, PostWords.MIN_LENGTH,
+                        PostWords.MAX_LENGTH));
+        row.setPositiveButtonText(L10n.t("Save"));
+        // Android's own Cancel follows the activity's language, as the folder row's did.
+        row.setNegativeButtonText(L10n.t("Cancel"));
+        EditText field = row.getEditText();
+        field.setSingleLine(false);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        field.setMinLines(3);
+        field.setMaxLines(8);
+        field.setHint(L10n.t("One word or phrase per line"));
+        row.setText(setting.savedValue());
+        row.setOnPreferenceChangeListener((preference, typed) -> {
+            String raw = typed == null ? "" : typed.toString();
+            String clean = PostWords.clean(raw);
+            if (clean.equals(raw)) return true;
+            // Keeps the clean list in place of what was typed, as the folder row does.
+            int leftOut = PostWords.leftOut(raw);
+            ((WordsRow) preference).setText(clean);
+            if (leftOut > 0) {
+                Utils.showToastLong(L10n.quantity(leftOut,
+                        "%1$d line was left out. A phrase needs %2$d to %3$d characters, one given twice counts "
+                                + "once, and a list holds %4$d.",
+                        "%1$d lines were left out. A phrase needs %2$d to %3$d characters, one given twice counts "
+                                + "once, and a list holds %4$d.",
+                        leftOut, PostWords.MIN_LENGTH, PostWords.MAX_LENGTH, PostWords.MAX_PHRASES));
+            }
+            return false;
+        });
+        return row;
+    }
+
+    /**
+     * What a word list's row says: how many phrases it holds, and for the hide list how many posts
+     * it has hidden since Facebook started. Counts only, never a phrase.
+     */
+    static String wordsSummary(String stored, boolean hides) {
+        int phrases = PostWords.count(stored);
+        if (phrases == 0) {
+            return hides ? L10n.t("No words yet, so no post is hidden.") : L10n.t("No words yet.");
+        }
+        String summary = L10n.quantity(phrases, "%1$d word or phrase.", "%1$d words or phrases.", phrases);
+        int hidden = hides ? PostWords.hiddenSinceStart() : 0;
+        if (hidden > 0) {
+            summary += " " + L10n.quantity(hidden, "Hid %1$d post since Facebook started.",
+                    "Hid %1$d posts since Facebook started.", hidden);
+        }
+        return summary;
+    }
+
+    private static Preference info(Context context, String title, String summary) {
+        Preference preference = new Row(context);
+        preference.setTitle(title);
+        preference.setSummary(summary);
+        preference.setSelectable(false);
+        preference.setPersistent(false);
+        return preference;
+    }
+
+    /**
+     * Lets a row's title and summary wrap to as many lines as they need. Android draws a row's
+     * title on one line and cuts its summary at ten, and at 200% text size the paused card, the
+     * Pause row and the list of what Pause can't reach ran past ten lines and lost their ends.
+     */
+    static void showAllText(View row) {
+        TextView title = row.findViewById(android.R.id.title);
+        if (title != null) {
+            title.setSingleLine(false);
+            title.setMaxLines(Integer.MAX_VALUE);
+        }
+        TextView summary = row.findViewById(android.R.id.summary);
+        if (summary != null) summary.setMaxLines(Integer.MAX_VALUE);
+    }
+
+    /** A section title, which a screen reader announces as a heading so a reader can jump between sections. */
+    static final class Heading extends PreferenceCategory {
+        Heading(Context context) {
+            super(context);
+        }
+
+        @Override
+        protected void onBindView(View view) {
+            super.onBindView(view);
+            view.setAccessibilityHeading(true);
+            showAllText(view);
+            ScreenColors.heading(view);
+        }
+    }
+
+    /** A row of text, which a screen reader calls a button when a tap does something. */
+    static final class Row extends Preference implements ImmediateAction {
+        /** Set on a row whose tap does what it says at once, which then goes without a chevron. */
+        boolean actsAtOnce;
+
+        Row(Context context) {
+            super(context);
+        }
+
+        @Override
+        public boolean actsOnTap() {
+            return actsAtOnce;
+        }
+
+        @Override
+        protected void onBindView(View view) {
+            super.onBindView(view);
+            showAllText(view);
+            ScreenColors.row(view, this);
+            view.setAccessibilityDelegate(isSelectable() ? new RowSemantics(this, Button.class) : null);
+        }
+    }
+
+    /** A switch row, which a screen reader calls a switch and reads as on or off. */
+    static final class Toggle extends SwitchPreference {
+        Toggle(Context context) {
+            super(context);
+        }
+
+        @Override
+        protected void onBindView(View view) {
+            super.onBindView(view);
+            showAllText(view);
+            ScreenColors.row(view, this);
+            view.setAccessibilityDelegate(new RowSemantics(this, Switch.class));
+        }
+    }
+
+    /**
+     * An edit dialog shrinks to fit above the keyboard instead of going under it. Android's own
+     * EditTextPreference only asks for the keyboard, so at a large font size a long message pushed
+     * the dialog's Save and Cancel behind the keyboard, where nobody could reach them. The dialog's
+     * keyboard state is kept; only how it adjusts changes.
+     */
+    static void fitAboveKeyboard(Dialog dialog) {
+        Window window = dialog == null ? null : dialog.getWindow();
+        if (window == null) return;
+        int mode = window.getAttributes().softInputMode;
+        window.setSoftInputMode((mode & ~WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST)
+                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+    }
+
+    /**
+     * The save folder's row. Its summary follows its text, whoever sets it: the person, the shared
+     * page syncing it from the setting, or an import.
+     */
+    static final class FolderRow extends EditTextPreference {
+        FolderRow(Context context) {
+            super(context);
+        }
+
+        @Override
+        public void setText(String text) {
+            super.setText(text);
+            setSummary(folderSummary(SaveFolder.sanitize(text)));
+        }
+
+        @Override
+        protected void onBindView(View view) {
+            super.onBindView(view);
+            showAllText(view);
+            ScreenColors.row(view, this);
+            view.setAccessibilityDelegate(new RowSemantics(this, Button.class));
+        }
+
+        /** Its edit dialog takes the screen's colours, as the other rows' dialogs do. */
+        @Override
+        protected void showDialog(Bundle state) {
+            super.showDialog(state);
+            if (getDialog() instanceof AlertDialog) ScreenColors.dialog((AlertDialog) getDialog());
+            fitAboveKeyboard(getDialog());
+        }
+    }
+
+    /**
+     * A word list's row. Its summary follows its text, whoever sets it: the person, the shared page
+     * syncing it from the setting, or an import.
+     */
+    static final class WordsRow extends EditTextPreference {
+        final boolean hides;
+
+        WordsRow(Context context, boolean hides) {
+            super(context);
+            this.hides = hides;
+        }
+
+        @Override
+        public void setText(String text) {
+            super.setText(text);
+            setSummary(wordsSummary(text, hides));
+        }
+
+        @Override
+        protected void onBindView(View view) {
+            super.onBindView(view);
+            showAllText(view);
+            ScreenColors.row(view, this);
+            view.setAccessibilityDelegate(new RowSemantics(this, Button.class));
+        }
+
+        /** Its edit dialog takes the screen's colours, as the folder's does. */
+        @Override
+        protected void showDialog(Bundle state) {
+            super.showDialog(state);
+            if (getDialog() instanceof AlertDialog) ScreenColors.dialog((AlertDialog) getDialog());
+            fitAboveKeyboard(getDialog());
+        }
+    }
+
+    /**
+     * The video file name's row. Its summary follows its text, whoever sets it: the person, the
+     * shared page syncing it from the setting, or an import.
+     */
+    static final class FileNameRow extends EditTextPreference {
+        FileNameRow(Context context) {
+            super(context);
+        }
+
+        @Override
+        public void setText(String text) {
+            super.setText(text);
+            setSummary(fileNameSummary(FileNameTemplate.sanitize(text)));
+        }
+
+        @Override
+        protected void onBindView(View view) {
+            super.onBindView(view);
+            showAllText(view);
+            ScreenColors.row(view, this);
+            view.setAccessibilityDelegate(new RowSemantics(this, Button.class));
+        }
+
+        /** Its edit dialog takes the screen's colours, as the folder's does. */
+        @Override
+        protected void showDialog(Bundle state) {
+            super.showDialog(state);
+            if (getDialog() instanceof AlertDialog) ScreenColors.dialog((AlertDialog) getDialog());
+            fitAboveKeyboard(getDialog());
+        }
+    }
+
+    /**
+     * The download quality's row. Its summary follows its value, whoever sets it: the person, the
+     * shared page syncing it from the setting, or an import.
+     */
+    static final class QualityRow extends ListPreference {
+        QualityRow(Context context) {
+            super(context);
+        }
+
+        @Override
+        public void setValue(String value) {
+            super.setValue(value);
+            showSummary();
+        }
+
+        void showSummary() {
+            DownloadQuality quality = DownloadQuality.BEST;
+            for (DownloadQuality candidate : DownloadQuality.values()) {
+                if (candidate.name().equals(getValue())) quality = candidate;
+            }
+            setSummary(qualitySummary(quality));
+        }
+
+        @Override
+        protected void onBindView(View view) {
+            super.onBindView(view);
+            showAllText(view);
+            ScreenColors.row(view, this);
+            view.setAccessibilityDelegate(new RowSemantics(this, Button.class));
+        }
+
+        /** Its list takes the screen's colours, as the other rows' dialogs do. */
+        @Override
+        protected void showDialog(Bundle state) {
+            super.showDialog(state);
+            if (getDialog() instanceof AlertDialog) ScreenColors.dialog((AlertDialog) getDialog());
+        }
+    }
+
+    /**
+     * The start tab's row. Its summary follows its value, whoever sets it: the person, the shared
+     * page syncing it from the setting, or an import.
+     */
+    static final class StartTabRow extends ListPreference {
+        StartTabRow(Context context) {
+            super(context);
+        }
+
+        @Override
+        public void setValue(String value) {
+            super.setValue(value);
+            showSummary();
+        }
+
+        void showSummary() {
+            StartTab tab = StartTab.MARKETPLACE;
+            for (StartTab candidate : StartTab.values()) {
+                if (candidate.name().equals(getValue())) tab = candidate;
+            }
+            setSummary(startTabSummary(tab));
+        }
+
+        @Override
+        protected void onBindView(View view) {
+            super.onBindView(view);
+            showAllText(view);
+            ScreenColors.row(view, this);
+            view.setAccessibilityDelegate(new RowSemantics(this, Button.class));
+        }
+
+        /** Its list takes the screen's colours, as the other rows' dialogs do. */
+        @Override
+        protected void showDialog(Bundle state) {
+            super.showDialog(state);
+            if (getDialog() instanceof AlertDialog) ScreenColors.dialog((AlertDialog) getDialog());
+        }
+    }
+
+    /**
+     * The comment order's row. Its summary follows its value, whoever sets it: the person, the
+     * shared page syncing it from the setting, or an import.
+     */
+    static final class CommentOrderRow extends ListPreference {
+        CommentOrderRow(Context context) {
+            super(context);
+        }
+
+        @Override
+        public void setValue(String value) {
+            super.setValue(value);
+            showSummary();
+        }
+
+        void showSummary() {
+            CommentOrder order = CommentOrder.FACEBOOK;
+            for (CommentOrder candidate : CommentOrder.values()) {
+                if (candidate.name().equals(getValue())) order = candidate;
+            }
+            setSummary(commentOrderSummary(order));
+        }
+
+        @Override
+        protected void onBindView(View view) {
+            super.onBindView(view);
+            showAllText(view);
+            ScreenColors.row(view, this);
+            view.setAccessibilityDelegate(new RowSemantics(this, Button.class));
+        }
+
+        /** Its list takes the screen's colours, as the other rows' dialogs do. */
+        @Override
+        protected void showDialog(Bundle state) {
+            super.showDialog(state);
+            if (getDialog() instanceof AlertDialog) ScreenColors.dialog((AlertDialog) getDialog());
+        }
+    }
+
+    static final class ExportRow extends ExportDiagnosticReportPreference {
+        ExportRow(Context context) {
+            super(context);
+        }
+
+        /** The two choices as cards, each saying what it does under its name. */
+        @Override
+        protected ListAdapter choices(Context dialogContext) {
+            ScreenColors colors = ScreenColors.shown == null ? ScreenColors.DEFAULT : ScreenColors.shown;
+            return new ChoiceCards(colors,
+                    new CharSequence[]{L10n.t(getContext(), "Copy quick report"),
+                            L10n.t(getContext(), "Save full report")},
+                    new CharSequence[]{L10n.t(getContext(), "Copy a short report to the clipboard."),
+                            L10n.t(getContext(), "Save the full report in Download/Morphe.")});
+        }
+
+        /**
+         * The screen's colours, before the dialog is shown so its first layout measures them. The
+         * cards bring their own spacing and press ripple, so the list draws no divider and no
+         * highlight of its own over them.
+         */
+        @Override
+        protected void onDialogCreated(AlertDialog dialog) {
+            ListView list = dialog.getListView();
+            if (list != null) {
+                list.setDivider(null);
+                list.setSelector(new ColorDrawable(Color.TRANSPARENT));
+            }
+            ScreenColors.dialog(dialog);
+        }
+
+        @Override
+        protected void onBindView(View view) {
+            super.onBindView(view);
+            showAllText(view);
+            ScreenColors.row(view, this);
+            view.setAccessibilityDelegate(new RowSemantics(this, Button.class));
+        }
+    }
+
+    static final class ClearRow extends ClearLogBufferPreference {
+        ClearRow(Context context) {
+            super(context);
+        }
+
+        @Override
+        protected void onBindView(View view) {
+            super.onBindView(view);
+            showAllText(view);
+            ScreenColors.row(view, this);
+            view.setAccessibilityDelegate(new RowSemantics(this, Button.class));
+        }
+    }
+
+    /** Font file, which opens the picker, or Use your phone's font, which acts at once. */
+    static final class FontRow extends FontFilePreference {
+        FontRow(HushfacebookPreferenceFragment page, Context context, int role) {
+            super(page, context, role);
+        }
+
+        @Override
+        protected void onBindView(View view) {
+            super.onBindView(view);
+            showAllText(view);
+            ScreenColors.row(view, this);
+            view.setAccessibilityDelegate(new RowSemantics(this, Button.class));
+        }
+    }
+
+    /** Export settings or Import settings. */
+    static final class BackupRow extends SettingsBackupPreference {
+        BackupRow(HushfacebookPreferenceFragment page, Context context, int action, String title, String summary) {
+            super(page, context, action, title, summary);
+        }
+
+        @Override
+        protected void onBindView(View view) {
+            super.onBindView(view);
+            showAllText(view);
+            ScreenColors.row(view, this);
+            view.setAccessibilityDelegate(new RowSemantics(this, Button.class));
+        }
+    }
+
+    /**
+     * What a screen reader hears about a row a tap acts on. The list itself gives such a row its
+     * place and a click action and no role, and the switch drawn in a switch row can't take
+     * focus, so on its own a switch row said neither that it was a switch nor whether it was on.
+     * A double tap goes through the list, the way a tap does, so the preference's own click runs.
+     */
+    static final class RowSemantics extends View.AccessibilityDelegate {
+        private final Preference preference;
+        private final Class<? extends View> role;
+
+        RowSemantics(Preference preference, Class<? extends View> role) {
+            this.preference = preference;
+            this.role = role;
+        }
+
+        @Override
+        public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(host, info);
+            AbsListView list = listOf(host);
+            int position = list == null ? AdapterView.INVALID_POSITION : list.getPositionForView(host);
+            if (position != AdapterView.INVALID_POSITION) {
+                list.onInitializeAccessibilityNodeInfoForItem(host, position, info);
+            }
+            info.setClassName(role.getName());
+            if (preference instanceof TwoStatePreference) {
+                info.setCheckable(true);
+                info.setChecked(((TwoStatePreference) preference).isChecked());
+            }
+            if (preference.isEnabled() && !info.getActionList().contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)) {
+                info.setClickable(true);
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
+            }
+        }
+
+        @Override
+        public void onInitializeAccessibilityEvent(View host, AccessibilityEvent event) {
+            super.onInitializeAccessibilityEvent(host, event);
+            // The click event is what a screen reader answers a double tap with, so it carries the
+            // state the tap left.
+            event.setClassName(role.getName());
+            if (preference instanceof TwoStatePreference) {
+                event.setChecked(((TwoStatePreference) preference).isChecked());
+            }
+        }
+
+        @Override
+        public boolean performAccessibilityAction(View host, int action, Bundle arguments) {
+            AbsListView list = listOf(host);
+            if (action == AccessibilityNodeInfo.ACTION_CLICK && list != null && preference.isEnabled()) {
+                int position = list.getPositionForView(host);
+                if (position != AdapterView.INVALID_POSITION) {
+                    return list.performItemClick(host, position, list.getItemIdAtPosition(position));
+                }
+            }
+            return super.performAccessibilityAction(host, action, arguments);
+        }
+
+        @Nullable
+        private static AbsListView listOf(View row) {
+            return row.getParent() instanceof AbsListView ? (AbsListView) row.getParent() : null;
+        }
+    }
+
+    /**
+     * The notice itself stays in English, as the licence texts it carries are: a translation of
+     * the GPL is not the licence.
+     */
+    private static void showNotice(Context context) {
+        TextView text = new TextView(context);
+        // NOTICE is hard-wrapped for a source file. Reflow prose on a narrow screen while keeping
+        // blank lines, headings, lists and the generated notice itself intact.
+        String notice = LicenseNotice.TEXT.replaceAll("(?<=[\\p{L}.,;])\\n(?=\\p{L})", " ")
+                .replaceAll("(?m)^(  .+?) {2,}(https?://[^\\n]+)$", "$1\n$2\n");
+        text.setText(notice);
+        text.setTextIsSelectable(true);
+        text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        text.setBreakStrategy(Layout.BREAK_STRATEGY_HIGH_QUALITY);
+        int pad = Math.round(16 * context.getResources().getDisplayMetrics().density);
+        text.setPadding(pad, pad, pad, pad);
+        text.setLineSpacing(Math.round(2 * context.getResources().getDisplayMetrics().density), 1.04f);
+        ScrollView scroll = new ScrollView(context);
+        scroll.addView(text);
+        ScreenColors colors = ScreenColors.shown == null ? ScreenColors.DEFAULT : ScreenColors.shown;
+        text.setTextColor(colors.summary);
+        text.setLinkTextColor(colors.heading);
+        Linkify.addLinks(text, Linkify.WEB_URLS);
+        ScreenColors.dialog(new AlertDialog.Builder(context)
+                .setTitle(L10n.t("Licenses"))
+                .setView(scroll)
+                .setPositiveButton(L10n.t("OK"), null)
+                .show());
+    }
+
+    @Override
+    protected CharSequence initializationErrorTitle(@Nullable Context context) {
+        return L10n.t(context, "Hushfacebook settings couldn't open");
+    }
+}
